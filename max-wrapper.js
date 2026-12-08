@@ -167,6 +167,44 @@ function _leaveTopLayer(el) {
   el.removeAttribute('popover');
 }
 
+/**
+ * Pins the view footer to the bottom of the viewport, above the maximized card.
+ * It has to join the top layer as well (after the card), otherwise menus that
+ * footer cards open upwards end up behind the card. The resets neutralise the
+ * browser's popover defaults. Returns the state for _unpinFooter().
+ */
+function _pinFooter(footer) {
+  const rect = footer.getBoundingClientRect();
+  const pinned = {
+    position: 'fixed', top: 'auto', right: 'auto', bottom: '0',
+    left: rect.left + 'px', width: rect.width + 'px', 'z-index': '9999',
+    margin: '0', padding: '0', border: '0', overflow: 'visible',
+    color: 'inherit', background: 'none',
+  };
+  const orig = {};
+  for (const [prop, value] of Object.entries(pinned)) {
+    orig[prop] = footer.style.getPropertyValue(prop);
+    footer.style.setProperty(prop, value);
+  }
+  _enterTopLayer(footer);
+  return { el: footer, orig };
+}
+
+function _unpinFooter(pin) {
+  if (!pin) return;
+  _leaveTopLayer(pin.el);
+  for (const [prop, value] of Object.entries(pin.orig)) {
+    if (value) pin.el.style.setProperty(prop, value);
+    else pin.el.style.removeProperty(prop);
+  }
+}
+
+// Padding of the maximized container. Its background reaches down to the screen
+// edge; the card itself ends above the view footer or, without a footer, above
+// the system navigation bar (the companion apps draw the dashboard behind it).
+const _FS_PAD = 'var(--lovelace-card-padding, 8px)';
+const _FS_PADDING = `${_FS_PAD} ${_FS_PAD} calc(${_FS_PAD} + var(--fs-footer-h, var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px))))`;
+
 // Tracks all mounted instances so when one card maximizes, others hide their toggle button.
 const _fswRegistry = new Set();
 
@@ -202,6 +240,8 @@ class MaximizeWrapperCard extends HTMLElement {
     if (config.card?.type) {
       const helpers = await window.loadCardHelpers();
       this.cardElement = await helpers.createCardElement(this._buildChildConfig(false));
+      // hass was set while we were waiting; some cards (e.g. entities) need it for their first render
+      if (this._hass) this.cardElement.hass = this._hass;
     } else {
       this.cardElement = null;
     }
@@ -232,9 +272,9 @@ class MaximizeWrapperCard extends HTMLElement {
           top: var(--fs-top, var(--header-height, 56px));
           left: var(--fs-left, 0px);
           width: var(--fs-width, 100vw);
-          height: calc(100vh - var(--fs-top, var(--header-height, 56px)) - var(--fs-footer-h, 0px));
+          height: calc(100vh - var(--fs-top, var(--header-height, 56px)));
           z-index: 4;
-          padding: var(--lovelace-card-padding, 8px);
+          padding: ${_FS_PADDING};
           box-sizing: border-box;
           background: var(--lovelace-background, var(--primary-background-color));
           overflow: hidden;
@@ -360,6 +400,9 @@ class MaximizeWrapperCard extends HTMLElement {
       const ANIM = 'top 0.35s cubic-bezier(0.4,0,0.2,1), left 0.35s cubic-bezier(0.4,0,0.2,1), width 0.35s cubic-bezier(0.4,0,0.2,1), height 0.35s cubic-bezier(0.4,0,0.2,1), border-radius 0.35s cubic-bezier(0.4,0,0.2,1), padding 0.35s cubic-bezier(0.4,0,0.2,1)';
 
       if (isMax) {
+        // Maximized again while still closing: finish that first
+        this._fsFinishClose?.();
+
         // Read the host element's rect — it's always in normal flow, gives accurate screen position
         const rect = this.getBoundingClientRect();
         this._fsOriginalRect = rect;
@@ -391,40 +434,18 @@ class MaximizeWrapperCard extends HTMLElement {
         // 2) Force synchronous reflow so the browser registers start state
         void fsContainer.offsetHeight;
 
-        // Measure the lovelace footer (if present) and pin it to the bottom of the viewport.
-        // The maximized card ends above the footer (height minus footerH), so the footer
-        // stays visible. z-index:9999 keeps it above the backdrop (and above the card
-        // in the z-index fallback without top layer).
-        const footer = _findHAFooter();
-        let footerH = 0;
-        if (footer) {
-          const fr = footer.getBoundingClientRect();
-          footerH = fr.height > 0 ? Math.round(fr.height) : 0;
-          if (footerH > 0) {
-            this._fsFooter = {
-              el:           footer,
-              origPosition: footer.style.position,
-              origBottom:   footer.style.bottom,
-              origLeft:     footer.style.left,
-              origWidth:    footer.style.width,
-              origZIndex:   footer.style.zIndex,
-            };
-            // Force footer into the root stacking context at z-index:9999
-            // so it paints above our z-index:4 maximize card.
-            footer.style.position = 'fixed';
-            footer.style.bottom   = '0';
-            footer.style.left     = fr.left + 'px';
-            footer.style.width    = fr.width + 'px';
-            footer.style.zIndex   = '9999';
-          }
+        // Keep the lovelace footer (if present) visible; the card ends above it.
+        const footer  = _findHAFooter();
+        const footerH = footer ? Math.round(footer.getBoundingClientRect().height) : 0;
+        if (footerH > 0) {
+          this._fsFooter = _pinFooter(footer);
+          fsContainer.style.setProperty('--fs-footer-h', footerH + 'px');
         }
-        if (footerH > 0) fsContainer.style.setProperty('--fs-footer-h', footerH + 'px');
 
         // Inject a full-viewport backdrop so other cards cannot be seen
-        // through the footer gap (or during the open animation).
-        // It lives in our shadow root, i.e. inside HA's stacking context:
-        // z-index:3 is above the dashboard but below HA's header, sidebar and
-        // the pinned footer. (Appended to document.body it would cover the
+        // during the animation. It lives in our shadow root, i.e. inside HA's
+        // stacking context: z-index:3 is above the dashboard but below HA's
+        // header and sidebar. (Appended to document.body it would cover the
         // whole HA UI since HA 2026.11 isolates <home-assistant-main>.)
         const backdrop = document.createElement('div');
         backdrop.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;z-index:3;background:var(--lovelace-background, var(--primary-background-color));pointer-events:none;';
@@ -441,9 +462,9 @@ class MaximizeWrapperCard extends HTMLElement {
           top:          'var(--fs-top, var(--header-height, 56px))',
           left:         'var(--fs-left, 0px)',
           width:        'var(--fs-width, 100vw)',
-          height:       `calc(100vh - var(--fs-top, var(--header-height, 56px)) - ${footerH}px)`,
+          height:       'calc(100vh - var(--fs-top, var(--header-height, 56px)))',
           borderRadius: '0',
-          padding:      'var(--lovelace-card-padding, 8px)',
+          padding:      _FS_PADDING,
         });
 
         fsContainer.classList.add('maximized');
@@ -456,7 +477,8 @@ class MaximizeWrapperCard extends HTMLElement {
         const afterOpen = () => {
           if (openDone) return;
           openDone = true;
-          this._fsLocks = _lockHAScroll();
+          // Not if it was closed again in the meantime, the page would stay locked
+          if (fsContainer.classList.contains('maximized') && !this._fsLocks) this._fsLocks = _lockHAScroll();
         };
         fsContainer.addEventListener('transitionend', afterOpen, { once: true });
         setTimeout(afterOpen, OPEN_DURATION + 50);
@@ -466,14 +488,6 @@ class MaximizeWrapperCard extends HTMLElement {
         // background is already at the right position when the card returns.
         _unlockHAScroll(this._fsLocks);
         this._fsLocks = null;
-        if (this._fsFooter) {
-          this._fsFooter.el.style.position = this._fsFooter.origPosition;
-          this._fsFooter.el.style.bottom   = this._fsFooter.origBottom;
-          this._fsFooter.el.style.left     = this._fsFooter.origLeft;
-          this._fsFooter.el.style.width    = this._fsFooter.origWidth;
-          this._fsFooter.el.style.zIndex   = this._fsFooter.origZIndex;
-          this._fsFooter = null;
-        }
         this._notifyOthers(false);
 
         // Animate back to original card rect
@@ -497,8 +511,11 @@ class MaximizeWrapperCard extends HTMLElement {
           // transitionend bubbles up from the child card (e.g. hover effects)
           if (e && e.target !== fsContainer) return;
           fsContainer.removeEventListener('transitionend', cleanup);
-          // Return element to normal flow
+          clearTimeout(cleanupTimer);
+          this._fsFinishClose = null;
+          // Return element and footer to normal flow
           _leaveTopLayer(fsContainer);
+          this._restoreFooter();
           ['position','top','left','width','height','zIndex','boxSizing',
            'background','overflow','borderRadius','padding','transition'].forEach(
             p => fsContainer.style.removeProperty(p.replace(/[A-Z]/g, c => '-' + c.toLowerCase()))
@@ -519,7 +536,8 @@ class MaximizeWrapperCard extends HTMLElement {
           }
         };
         fsContainer.addEventListener('transitionend', cleanup);
-        setTimeout(cleanup, 500); // fallback
+        const cleanupTimer = setTimeout(cleanup, 500); // fallback
+        this._fsFinishClose = cleanup;
       }
 
       this.classList.toggle('maximized', isMax);
@@ -572,46 +590,15 @@ class MaximizeWrapperCard extends HTMLElement {
     this._editMode = val;
     this.classList.toggle('edit-mode', !!val);
     // Exit maximize mode when edit mode is activated
-    if (val) {
-      const fsContainer = this.shadowRoot?.getElementById('fs-container');
-      if (fsContainer?.classList.contains('maximized')) {
-        this._stopLayoutWatch();
-        _leaveTopLayer(fsContainer);
-        fsContainer.classList.remove('maximized');
-        this.classList.remove('maximized');
-        ['position','top','left','width','height','z-index','box-sizing',
-         'background','overflow','border-radius','padding','transition'].forEach(
-          p => fsContainer.style.removeProperty(p)
-        );
-        _unlockHAScroll(this._fsLocks);
-        this._fsLocks = null;
-        if (this._fsFooter) {
-          this._fsFooter.el.style.position = this._fsFooter.origPosition;
-          this._fsFooter.el.style.bottom   = this._fsFooter.origBottom;
-          this._fsFooter.el.style.left     = this._fsFooter.origLeft;
-          this._fsFooter.el.style.width    = this._fsFooter.origWidth;
-          this._fsFooter.el.style.zIndex   = this._fsFooter.origZIndex;
-          this._fsFooter = null;
-        }
-        fsContainer.style.removeProperty('--fs-footer-h');
-        fsContainer.style.removeProperty('--fs-top');
-        fsContainer.style.removeProperty('--fs-left');
-        fsContainer.style.removeProperty('--fs-width');
-        if (this._fsBackdrop) {
-          this._fsBackdrop.remove();
-          this._fsBackdrop = null;
-        }
-        this._notifyOthers(false);
-        this.cardElement?.classList.remove('fs-maximized');
-        if (this._fsPlaceholder) {
-          this._fsPlaceholder.remove();
-          this._fsPlaceholder = null;
-        }
-      }
-    }
+    if (val) this._exitMaximize();
     if (this.cardElement && 'editMode' in this.cardElement) {
       this.cardElement.editMode = val;
     }
+  }
+
+  _restoreFooter() {
+    _unpinFooter(this._fsFooter);
+    this._fsFooter = null;
   }
 
   // Immediately exit maximize mode without animation — used on navigation and edit mode.
@@ -624,14 +611,7 @@ class MaximizeWrapperCard extends HTMLElement {
     _unlockHAScroll(this._fsLocks);
     this._fsLocks = null;
 
-    if (this._fsFooter) {
-      this._fsFooter.el.style.position = this._fsFooter.origPosition;
-      this._fsFooter.el.style.bottom   = this._fsFooter.origBottom;
-      this._fsFooter.el.style.left     = this._fsFooter.origLeft;
-      this._fsFooter.el.style.width    = this._fsFooter.origWidth;
-      this._fsFooter.el.style.zIndex   = this._fsFooter.origZIndex;
-      this._fsFooter = null;
-    }
+    this._restoreFooter();
     if (this._fsBackdrop) {
       this._fsBackdrop.remove();
       this._fsBackdrop = null;
@@ -654,6 +634,7 @@ class MaximizeWrapperCard extends HTMLElement {
 
     this.classList.remove('maximized');
     this.cardElement?.classList.remove('fs-maximized');
+    this.shadowRoot.getElementById('fs-btn').title = 'Maximieren';
 
     const cardInner = this.shadowRoot?.getElementById('card-inner');
     if (cardInner) this._applyRowSize(cardInner, this._config?.grid_options?.rows);
@@ -675,6 +656,7 @@ class MaximizeWrapperCard extends HTMLElement {
       if (drawer) targets.push(drawer);
       if (panel) targets.push(panel);
       if (sidebar) targets.push(sidebar);
+      if (this._fsFooter) targets.push(this._fsFooter.el);
     } catch (_) {}
     return targets;
   }
@@ -790,14 +772,7 @@ class MaximizeWrapperCard extends HTMLElement {
     this.cardElement?.classList.remove('fs-maximized');
     _unlockHAScroll(this._fsLocks);
     this._fsLocks = null;
-    if (this._fsFooter) {
-      this._fsFooter.el.style.position = this._fsFooter.origPosition;
-      this._fsFooter.el.style.bottom   = this._fsFooter.origBottom;
-      this._fsFooter.el.style.left     = this._fsFooter.origLeft;
-      this._fsFooter.el.style.width    = this._fsFooter.origWidth;
-      this._fsFooter.el.style.zIndex   = this._fsFooter.origZIndex;
-      this._fsFooter = null;
-    }
+    this._restoreFooter();
     if (this._fsPlaceholder) {
       this._fsPlaceholder.remove();
       this._fsPlaceholder = null;
